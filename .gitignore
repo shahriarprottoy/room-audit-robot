@@ -1,0 +1,5 @@
+robot/scans/
+robot/*.jpg
+*.pt
+__pycache__/
+*.pyc
