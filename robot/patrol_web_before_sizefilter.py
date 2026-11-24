@@ -1,0 +1,519 @@
+import os, re, sys, json, time, threading, datetime
+import cv2
+import torch
+torch.set_num_threads(2)                     # leave CPU for driving and video
+from flask import Flask, Response, jsonify, send_from_directory, request
+from picamera2 import Picamera2
+from ultralytics import YOLO
+
+sys.path.append("/home/shahriar/Freenove_4WD_Smart_Car_Kit_for_Raspberry_Pi/Code/Server")
+from motor import Ordinary_Car
+from infrared import Infrared
+from servo import Servo
+from buzzer import Buzzer
+
+# ================= Motion settings (duty cycle in %) =================
+# 100 % duty = 4095 counts on the PCA9685 (12-bit PWM)
+BASE_DUTY = 13.0      # forward duty when centred on the line
+KP_DUTY   = 4.75      # steering duty per unit of line error
+KD_DUTY   = 0.9       # damping duty per (error unit / second)
+SLOWDOWN  = 0.1       # reduce forward duty by 10 % per error unit
+MAX_DUTY  = 53.7      # max duty for any wheel
+RAMP_DUTY = 100.0     # max duty change per loop (10 ms); 100 = no ramp
+PWM_MAX   = 4095      # PCA9685 12-bit resolution
+DIRECTION = -1        # motors on this car are wired reversed
+CORNER_SIDE = "left"  # corner direction on the loop (used when line is lost)
+LOST_TIMEOUT = 3.0    # pause if the line is not found for this long (s)
+ERROR = {4: -2, 6: -1, 2: 0, 3: 1, 1: 2}   # sensor value -> line error
+
+# ================= Zones / checkpoint markers =================
+ZONES = ["ZONE-A", "ZONE-B"]   # in the order the robot reaches them
+CP_MIN_BLACK = 0.15   # all-black must last this long (s) to count as a marker
+CP_COOLDOWN  = 3.0    # ignore markers for this long after one (s)
+CP_GAP       = 0.15   # short non-black flickers inside a marker are ignored (s)
+CLEAR_TIME   = 0.8    # drive straight this long to get off a marker (s)
+STOP_AFTER_LAP = True # pause after a full lap and show the lap report
+
+# Objects the robot can check (name -> YOLO class id)
+OBJECTS = {"bottle": 39, "sports ball": 32, "cup": 41, "book": 73, "vase": 75, "teddy bear": 77}
+DEFAULT_LAYOUT = {"ZONE-A": ["bottle"], "ZONE-B": ["cup"]}
+
+# ================= Scan settings =================
+PAN_ANGLES = [60, 90, 120]     # camera pan: left, centre, right
+TILT_ANGLE = 90
+CONF = 0.4
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+SCAN_DIR = os.path.join(BASE_DIR, "scans")
+LAYOUT_FILE = os.path.join(BASE_DIR, "layout.json")
+PORT = 8080
+# =====================================================================
+
+car, ir, servo, buzzer = Ordinary_Car(), Infrared(), Servo(), Buzzer()
+picam2 = Picamera2()
+picam2.configure(picam2.create_video_configuration(main={"size": (640, 480), "format": "RGB888"}))
+picam2.start()
+model = YOLO("yolo11n.pt")
+model(picam2.capture_array(), verbose=False)  # warm-up
+
+def load_layout():
+    try:
+        with open(LAYOUT_FILE) as f:
+            data = json.load(f)
+    except Exception:
+        data = DEFAULT_LAYOUT
+    return {z: [o for o in data.get(z, []) if o in OBJECTS] for z in ZONES}
+
+layout = load_layout()
+state = "idle"            # idle | running | paused | scanning
+message = "Ready. Place the robot just before ZONE-A, then press Start."
+scan_requested = False
+scans = []
+next_zone_idx = 0
+lap = 1
+lap_results = {}          # zone -> {object: confidence} for the current lap
+lap_report = []
+last_black = 0.0
+frame_lock = threading.Lock()
+latest_frame = None
+_last_duty = (0.0, 0.0, 0.0, 0.0)
+
+# ---------------- Mecanum drive ----------------
+def duty_to_pwm(d):
+    """Duty cycle in % (-100..100) -> PCA9685 counts (-4095..4095)."""
+    return int(round(d / 100.0 * PWM_MAX))
+
+def mecanum_drive(vy, vx, w):
+    """Mecanum inverse kinematics (same form as Freenove car.py).
+    vy = forward duty %, vx = sideways duty % (+ = right),
+    w  = rotation duty % (+ = counter-clockwise / left)."""
+    global _last_duty
+    fl = vy + vx - w
+    bl = vy - vx - w
+    fr = vy - vx + w
+    br = vy + vx + w
+    peak = max(abs(fl), abs(bl), abs(fr), abs(br))
+    if peak > MAX_DUTY:
+        k = MAX_DUTY / peak
+        fl, bl, fr, br = fl * k, bl * k, fr * k, br * k
+    target = (fl, bl, fr, br)
+    if vy == 0 and vx == 0 and w == 0:
+        _last_duty = (0.0, 0.0, 0.0, 0.0)
+    else:
+        _last_duty = tuple(p + max(-RAMP_DUTY, min(RAMP_DUTY, t - p))
+                           for p, t in zip(_last_duty, target))
+    car.set_motor_model(*(duty_to_pwm(x) * DIRECTION for x in _last_duty))
+
+def stop_motors():
+    mecanum_drive(0.0, 0.0, 0.0)
+
+def beep(t=0.12):
+    try:
+        buzzer.set_state(True); time.sleep(t); buzzer.set_state(False)
+    except Exception:
+        pass
+
+# ---------------- Camera thread ----------------
+def camera_loop():
+    global latest_frame
+    while True:
+        f = picam2.capture_array()
+        with frame_lock:
+            latest_frame = f
+
+def get_frame():
+    with frame_lock:
+        return None if latest_frame is None else latest_frame.copy()
+
+# ---------------- Scan + compare ----------------
+def check_zone(zone, found):
+    expected = layout.get(zone, [])
+    return {
+        "expected": expected,
+        "ok": [o for o in expected if o in found],
+        "missing": [o for o in expected if o not in found],
+        "unexpected": [o for o in found if o not in expected],
+    }
+
+def do_scan(zone=None):
+    global message
+    message = f"Scanning {zone or 'here'}..."
+    beep()
+    stamp = datetime.datetime.now().strftime("%H%M%S")
+    found, images = {}, []
+    servo.set_servo_pwm('1', TILT_ANGLE)
+    for i, angle in enumerate(PAN_ANGLES):
+        servo.set_servo_pwm('0', angle)
+        time.sleep(0.7)
+        frame = get_frame()
+        if frame is None:
+            continue
+        r = model(frame, imgsz=640, conf=CONF, classes=list(OBJECTS.values()), verbose=False)[0]
+        for b in r.boxes:
+            name, conf = model.names[int(b.cls)], float(b.conf)
+            found[name] = max(found.get(name, 0.0), conf)
+        fname = f"scan_{stamp}_{zone or 'manual'}_{angle}.jpg"
+        cv2.imwrite(os.path.join(SCAN_DIR, fname), r.plot())
+        images.append(fname)
+    servo.set_servo_pwm('0', 90)
+    result = {
+        "number": len(scans) + 1,
+        "time": datetime.datetime.now().strftime("%H:%M:%S"),
+        "zone": zone or "manual",
+        "found": {k: round(v, 2) for k, v in found.items()},
+        "images": images,
+        "check": None,
+    }
+    if zone:
+        result["check"] = check_zone(zone, found)
+        lap_results[zone] = dict(found)
+    scans.append(result)
+    summary = ", ".join(f"{k} {v:.0%}" for k, v in found.items()) or "nothing"
+    message = f"{result['zone']}: {summary}"
+    print(f"[Scan {result['number']}] {message}  check={result['check']}")
+    return result
+
+def finish_lap():
+    """Compare the whole lap with the expected layout (finds misplaced objects)."""
+    report = []
+    found_in = {}
+    for z, f in lap_results.items():
+        for o in f:
+            found_in.setdefault(o, []).append(z)
+    for z in ZONES:
+        if z not in lap_results:
+            report.append(f"⏭️ {z}: not scanned")
+            continue
+        exp, f = layout.get(z, []), lap_results[z]
+        for o in exp:
+            if o in f:
+                report.append(f"✅ {z}: {o} in place")
+            else:
+                elsewhere = [zz for zz in found_in.get(o, []) if zz != z]
+                if elsewhere:
+                    report.append(f"⚠️ {z}: {o} MISPLACED - found in {', '.join(elsewhere)}")
+                else:
+                    report.append(f"❌ {z}: {o} MISSING")
+        for o in f:
+            if o not in exp and not any(o in layout.get(zz, []) for zz in ZONES):
+                report.append(f"➕ {z}: unexpected {o}")
+    if not report:
+        report.append("No objects expected in the layout.")
+    return report
+
+# ---------------- Control thread (driving + markers + scanning) ----------------
+def control_loop():
+    global state, message, scan_requested, next_zone_idx, lap, lap_report, last_black
+    err = last_err = rate = 0.0
+    last_change = time.time()
+    last_side = CORNER_SIDE
+    lost_since = None
+    black_since = None
+    last_seen7 = 0.0
+    last_cp = 0.0
+    stopped = True
+
+    def reset_pd():
+        nonlocal err, last_err, rate, last_change, lost_since
+        err = last_err = rate = 0.0
+        last_change = time.time()
+        lost_since = None
+
+    while True:
+        now = time.time()
+
+        # ----- manual scan (button) -----
+        if scan_requested and state in ("running", "paused", "idle"):
+            resume = (state == "running")
+            stop_motors(); stopped = True
+            state = "scanning"
+            time.sleep(0.3)
+            do_scan(None)
+            scan_requested = False
+            state = "running" if resume else "paused"
+            reset_pd()
+            continue
+
+        if state != "running":
+            if not stopped:
+                stop_motors(); stopped = True
+            black_since = None
+            time.sleep(0.05)
+            continue
+        stopped = False
+
+        v = ir.read_all_infrared()
+
+        # ----- checkpoint marker detection -----
+        if v == 7:
+            if black_since is None:
+                black_since = now
+            last_seen7 = now
+        elif black_since is not None and now - last_seen7 > CP_GAP:
+            last_black = last_seen7 - black_since          # marker/corner finished
+            black_since = None
+        if black_since is not None and v == 7:
+            if now - black_since >= CP_MIN_BLACK and now - last_cp > CP_COOLDOWN:
+                last_black = now - black_since
+                black_since = None
+                zone = ZONES[next_zone_idx]
+                stop_motors(); stopped = True
+                state = "scanning"
+                time.sleep(0.3)
+                do_scan(zone)
+                lap_done = (next_zone_idx == len(ZONES) - 1)
+                next_zone_idx = (next_zone_idx + 1) % len(ZONES)
+                # drive off the marker
+                state = "running"
+                mecanum_drive(BASE_DUTY, 0.0, 0.0)
+                time.sleep(CLEAR_TIME)
+                last_cp = time.time()
+                reset_pd()
+                if lap_done:
+                    lap_report = finish_lap()
+                    print(f"===== Lap {lap} report =====")
+                    for line in lap_report:
+                        print("  " + line)
+                    message = f"Lap {lap} complete - see the lap report"
+                    lap_results.clear()
+                    lap += 1
+                    if STOP_AFTER_LAP:
+                        stop_motors(); stopped = True
+                        state = "paused"
+                continue
+
+        # ----- PD line following -----
+        if v in ERROR:
+            err = ERROR[v]; lost_since = None
+            if err < 0: last_side = "left"
+            elif err > 0: last_side = "right"
+        elif v in (5, 7):
+            pass
+        else:
+            if lost_since is None:
+                lost_since = now
+            if now - lost_since > LOST_TIMEOUT:
+                stop_motors(); stopped = True
+                state = "paused"
+                message = "Line lost - paused. Put it back on the line and press Resume."
+                continue
+            err = -3 if last_side == "left" else 3
+
+        if err != last_err:
+            dt = max(now - last_change, 0.15)
+            rate = max(-6.0, min(6.0, (err - last_err) / dt))
+            last_err, last_change = err, now
+        elif now - last_change > 0.3:
+            rate = 0.0
+
+        steer = KP_DUTY * err + KD_DUTY * rate
+        base = BASE_DUTY * max(0.0, 1.0 - SLOWDOWN * abs(err))
+        mecanum_drive(base, 0.0, -steer)
+        time.sleep(0.01)
+
+# ---------------- Web page ----------------
+app = Flask(__name__)
+
+PAGE = """<!doctype html><html><head><meta charset="utf-8"><title>Room Audit Robot</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+ body{background:#111;color:#eee;font-family:sans-serif;margin:0;padding:12px;text-align:center}
+ img.video{max-width:95%;border:2px solid #444;border-radius:8px}
+ .btns button{font-size:16px;padding:11px 16px;margin:5px;border:none;border-radius:10px;color:#fff;cursor:pointer}
+ .start{background:#2a9d4b}.scan{background:#2d6cdf}.pause{background:#d08b16}.stop{background:#d33}.grey{background:#555}
+ #status{font-size:17px;margin:8px}
+ .panel{background:#1d1d1d;border-radius:10px;max-width:900px;margin:12px auto;padding:10px}
+ .scanbox{background:#1d1d1d;border-radius:10px;margin:10px auto;padding:8px;max-width:900px;text-align:left}
+ .scanbox img{width:32%;margin:0.5%;border-radius:6px}
+ table{margin:auto;border-collapse:collapse} td,th{padding:6px 10px;border-bottom:1px solid #333}
+ .ok{color:#4cd964}.bad{color:#ff5a52}.warn{color:#ffcc00}
+ #report{text-align:left;display:inline-block;font-size:16px;line-height:1.7}
+</style></head><body>
+<h2>Room Audit Robot</h2>
+<img class="video" src="/video">
+<div id="status">...</div>
+<div class="btns">
+ <button class="start" onclick="cmd('start')">&#9654; Start</button>
+ <button class="pause" onclick="cmd('pause')">&#9208; Pause / Resume (P)</button>
+ <button class="stop"  onclick="cmd('stop')">&#9940; STOP (Esc)</button>
+ <button class="scan"  onclick="cmd('scan')">&#128247; Manual scan (Space)</button>
+ <button class="grey"  onclick="cmd('resetlap')">&#8634; Reset lap</button>
+ &nbsp; Next zone: <select id="zonesel" onchange="setZone(this.value)"></select>
+</div>
+<div class="panel"><h3>Lap report</h3><div id="report">No complete lap yet.</div></div>
+<div class="panel"><h3>Expected layout</h3><div id="layout"></div><br>
+ <button class="grey" style="color:#fff;border:none;border-radius:8px;padding:8px 14px" onclick="saveLayout()">Save layout</button><span id="lsaved"></span>
+</div>
+<div class="panel"><h3>Live tuning</h3><div id="sliders"></div>
+ <button class="grey" style="color:#fff;border:none;border-radius:8px;padding:8px 14px" onclick="saveParams()">Save values to file</button><span id="saved"></span>
+</div>
+<h3>Scan history</h3><div id="scans"></div>
+<script>
+function cmd(c){ fetch('/cmd/'+c).then(refresh); }
+document.addEventListener('keydown', e=>{
+  if(e.target.tagName==='INPUT'||e.target.tagName==='SELECT') return;
+  if(e.code==='Space'){ e.preventDefault(); cmd('scan'); }
+  if(e.key==='p'||e.key==='P') cmd('pause');
+  if(e.key==='Escape') cmd('stop');
+});
+function fmtFound(f){ const k=Object.keys(f); return k.length ? k.map(n=>n+' ('+Math.round(f[n]*100)+'%)').join(', ') : 'nothing'; }
+function fmtCheck(c){
+  if(!c) return '';
+  let s='';
+  c.ok.forEach(o=>{ s+='<span class="ok">&#10004; '+o+'</span> &nbsp; '; });
+  c.missing.forEach(o=>{ s+='<span class="bad">&#10008; '+o+' missing</span> &nbsp; '; });
+  c.unexpected.forEach(o=>{ s+='<span class="warn">+ '+o+'</span> &nbsp; '; });
+  return '<br>'+(s || 'nothing expected here');
+}
+let shown=-1, shownRep=null;
+function refresh(){
+  fetch('/status').then(r=>r.json()).then(s=>{
+    document.getElementById('status').innerHTML='<b>State:</b> '+s.state+' &nbsp;|&nbsp; <b>Lap:</b> '+s.lap+
+      ' &nbsp;|&nbsp; <b>Next zone:</b> '+s.next_zone+' &nbsp;|&nbsp; <b>Last all-black:</b> '+s.last_black.toFixed(2)+' s<br>'+s.message;
+    const zs=document.getElementById('zonesel');
+    if(document.activeElement!==zs) zs.value=s.next_zone;
+    const rep=s.report.join('<br>');
+    if(rep!==shownRep){ shownRep=rep; document.getElementById('report').innerHTML = rep || 'No complete lap yet.'; }
+    const key = s.scans.length ? s.scans[s.scans.length-1].number : 0;
+    if(key!==shown){
+      shown=key;
+      document.getElementById('scans').innerHTML = s.scans.slice().reverse().map(x=>
+        '<div class="scanbox"><b>Scan '+x.number+' &ndash; '+x.zone+'</b> at '+x.time+' &mdash; found: '+fmtFound(x.found)+fmtCheck(x.check)+
+        '<br>'+x.images.map(i=>'<a href="/scans/'+i+'" target="_blank"><img src="/scans/'+i+'"></a>').join('')+'</div>').join('');
+    }
+  });
+}
+let LZ=[], LO=[];
+function loadLayout(){
+  fetch('/layout').then(r=>r.json()).then(d=>{
+    LZ=d.zones; LO=d.objects;
+    let h='<table><tr><th></th>'+LO.map(o=>'<th>'+o+'</th>').join('')+'</tr>';
+    LZ.forEach(z=>{
+      h+='<tr><td><b>'+z+'</b></td>'+LO.map(o=>'<td><input type="checkbox" data-z="'+z+'" data-o="'+o+'"'+((d.layout[z]||[]).includes(o)?' checked':'')+'></td>').join('')+'</tr>';
+    });
+    document.getElementById('layout').innerHTML=h+'</table>';
+    document.getElementById('zonesel').innerHTML=LZ.map(z=>'<option value="'+z+'">'+z+'</option>').join('');
+  });
+}
+function saveLayout(){
+  const L={}; LZ.forEach(z=>{ L[z]=[]; });
+  document.querySelectorAll('#layout input').forEach(cb=>{ if(cb.checked) L[cb.dataset.z].push(cb.dataset.o); });
+  fetch('/layout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(L)})
+    .then(()=>{ document.getElementById('lsaved').innerText=' Saved!'; });
+}
+function setZone(z){ fetch('/setzone/'+LZ.indexOf(z)); }
+const P = {BASE_DUTY:[8,35,0.5], KP_DUTY:[0,15,0.25], KD_DUTY:[0,3,0.05], RAMP_DUTY:[1,100,1], SLOWDOWN:[0,0.4,0.01], CP_MIN_BLACK:[0.05,1.5,0.05]};
+function setp(n,v){ fetch('/set/'+n+'/'+v); document.getElementById(n+'_v').innerText=v; }
+function saveParams(){ fetch('/save').then(()=>{ document.getElementById('saved').innerText=' Saved!'; }); }
+fetch('/params').then(r=>r.json()).then(v=>{
+  document.getElementById('sliders').innerHTML = Object.entries(P).map(([n,[a,b,st]])=>
+    n+': <b id="'+n+'_v">'+v[n]+'</b><br><input type="range" style="width:85%" min="'+a+'" max="'+b+'" step="'+st+'" value="'+v[n]+'" data-n="'+n+'" oninput="setp(this.dataset.n, this.value)"><br>'
+  ).join('');
+});
+loadLayout();
+setInterval(refresh, 1000); refresh();
+</script></body></html>"""
+
+@app.route("/")
+def index():
+    return PAGE
+
+@app.route("/cmd/<c>")
+def command(c):
+    global state, message, scan_requested, next_zone_idx, lap_report
+    if c == "start":
+        state, message = "running", "Patrolling - following the line"
+    elif c == "scan":
+        scan_requested = True
+    elif c == "pause":
+        if state == "running":
+            state, message = "paused", "Paused"
+        elif state in ("paused", "idle"):
+            state, message = "running", "Patrolling - following the line"
+    elif c == "stop":
+        state, message = "idle", "Stopped"
+        stop_motors()
+    elif c == "resetlap":
+        next_zone_idx = 0
+        lap_results.clear()
+        message = f"Lap reset - next zone is {ZONES[0]}"
+    return jsonify(ok=True, state=state)
+
+@app.route("/setzone/<int:i>")
+def set_zone(i):
+    global next_zone_idx, message
+    if 0 <= i < len(ZONES):
+        next_zone_idx = i
+        message = f"Next zone set to {ZONES[i]}"
+    return jsonify(ok=True)
+
+@app.route("/layout", methods=["GET", "POST"])
+def layout_api():
+    global layout
+    if request.method == "POST":
+        data = request.get_json(force=True) or {}
+        layout = {z: [o for o in data.get(z, []) if o in OBJECTS] for z in ZONES}
+        with open(LAYOUT_FILE, "w") as f:
+            json.dump(layout, f, indent=2)
+        print("Layout saved:", layout)
+    return jsonify(zones=ZONES, objects=list(OBJECTS), layout=layout)
+
+TUNABLE = ["BASE_DUTY", "KP_DUTY", "KD_DUTY", "RAMP_DUTY", "SLOWDOWN", "CP_MIN_BLACK"]
+
+@app.route("/params")
+def get_params():
+    return jsonify({n: globals()[n] for n in TUNABLE})
+
+@app.route("/set/<name>/<value>")
+def set_param(name, value):
+    if name not in TUNABLE:
+        return jsonify(error="unknown"), 400
+    globals()[name] = float(value)
+    print(f"{name} = {globals()[name]}")
+    return jsonify(ok=True)
+
+@app.route("/save")
+def save_params():
+    path = os.path.abspath(__file__)
+    src = open(path).read()
+    for n in TUNABLE:
+        src = re.sub(rf"^{n}\s*=\s*[^#\n]*", f"{n} = {globals()[n]} ", src, count=1, flags=re.M)
+    open(path, "w").write(src)
+    return jsonify(ok=True)
+
+@app.route("/status")
+def status():
+    return jsonify(state=state, message=message, lap=lap, next_zone=ZONES[next_zone_idx],
+                   last_black=last_black, report=lap_report, scans=scans[-8:])
+
+@app.route("/scans/<path:name>")
+def scan_image(name):
+    return send_from_directory(SCAN_DIR, name)
+
+def stream():
+    while True:
+        f = get_frame()
+        if f is None:
+            time.sleep(0.05); continue
+        cv2.putText(f, f"{state.upper()}  next: {ZONES[next_zone_idx]}", (10, 28),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 255, 255), 2)
+        ok, jpg = cv2.imencode(".jpg", f, [cv2.IMWRITE_JPEG_QUALITY, 65])
+        if ok:
+            yield b"--frame\r\nContent-Type: image/jpeg\r\n\r\n" + jpg.tobytes() + b"\r\n"
+        time.sleep(0.1)
+
+@app.route("/video")
+def video():
+    return Response(stream(), mimetype="multipart/x-mixed-replace; boundary=frame")
+
+if __name__ == "__main__":
+    os.makedirs(SCAN_DIR, exist_ok=True)
+    threading.Thread(target=camera_loop, daemon=True).start()
+    threading.Thread(target=control_loop, daemon=True).start()
+    servo.set_servo_pwm('0', 90); servo.set_servo_pwm('1', TILT_ANGLE)
+    print(f"Open http://<robot-ip>:{PORT}")
+    try:
+        app.run(host="0.0.0.0", port=PORT, threaded=True)
+    finally:
+        car.set_motor_model(0, 0, 0, 0)
+        car.close()
+        print("Stopped")

@@ -14,12 +14,12 @@ from buzzer import Buzzer
 
 # ================= Motion settings (duty cycle in %) =================
 # 100 % duty = 4095 counts on the PCA9685 (12-bit PWM)
-BASE_DUTY = 13.0      # forward duty when centred on the line
-KP_DUTY   = 4.75      # steering duty per unit of line error
-KD_DUTY   = 0.9       # damping duty per (error unit / second)
-SLOWDOWN  = 0.1       # reduce forward duty by 10 % per error unit
+BASE_DUTY = 13.0 # forward duty when centred on the line
+KP_DUTY = 4.75 # steering duty per unit of line error
+KD_DUTY = 0.9 # damping duty per (error unit / second)
+SLOWDOWN = 0.1 # reduce forward duty by 10 % per error unit
 MAX_DUTY  = 53.7      # max duty for any wheel
-RAMP_DUTY = 100.0     # max duty change per loop (10 ms); 100 = no ramp
+RAMP_DUTY = 100.0 # max duty change per loop (10 ms); 100 = no ramp
 PWM_MAX   = 4095      # PCA9685 12-bit resolution
 DIRECTION = -1        # motors on this car are wired reversed
 CORNER_SIDE = "left"  # corner direction on the loop (used when line is lost)
@@ -28,10 +28,12 @@ ERROR = {4: -2, 6: -1, 2: 0, 3: 1, 1: 2}   # sensor value -> line error
 
 # ================= Zones / checkpoint markers =================
 ZONES = ["ZONE-A", "ZONE-B"]   # in the order the robot reaches them
-CP_MIN_BLACK = 0.15   # all-black must last this long (s) to count as a marker
+CP_MIN_BLACK = 0.1 # all-black must last this long (s) to count as a marker
 CP_COOLDOWN  = 3.0    # ignore markers for this long after one (s)
 CP_GAP       = 0.15   # short non-black flickers inside a marker are ignored (s)
-CLEAR_TIME   = 0.8    # drive straight this long to get off a marker (s)
+CLEAR_TIME   = 1.5    # max time to drive straight off a marker (s)
+STOP_SETTLE  = 1.5    # wait after stopping at a zone before scanning (s)
+POST_ZONE_STRAIGHT = 2.0  # after a zone: if the line is lost, go straight (don't spin) for this long (s)
 STOP_AFTER_LAP = True # pause after a full lap and show the lap report
 
 # Objects the robot can check (name -> YOLO class id)
@@ -39,9 +41,13 @@ OBJECTS = {"bottle": 39, "sports ball": 32, "cup": 41, "book": 73, "vase": 75, "
 DEFAULT_LAYOUT = {"ZONE-A": ["bottle"], "ZONE-B": ["cup"]}
 
 # ================= Scan settings =================
-PAN_ANGLES = [60, 90, 120]     # camera pan: left, centre, right
+PAN_ANGLES = [65, 90, 115]     # camera pan: left, centre, right
+PAN_STEP    = 2      # degrees per servo step (smaller = smoother)
+PAN_DELAY   = 0.03   # seconds between servo steps
+SCAN_SETTLE = 1.0    # wait at each angle before taking the photo (s)
 TILT_ANGLE = 90
 CONF = 0.4
+MIN_BOX_H = 0.15 # ignore objects smaller than this fraction of the image height (far away)
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SCAN_DIR = os.path.join(BASE_DIR, "scans")
 LAYOUT_FILE = os.path.join(BASE_DIR, "layout.json")
@@ -106,6 +112,18 @@ def mecanum_drive(vy, vx, w):
 def stop_motors():
     mecanum_drive(0.0, 0.0, 0.0)
 
+current_pan = 90
+
+def smooth_pan(target):
+    """Turn the camera head slowly to the target angle (less shaking)."""
+    global current_pan
+    target = int(target)
+    while current_pan != target:
+        step = max(-PAN_STEP, min(PAN_STEP, target - current_pan))
+        current_pan += step
+        servo.set_servo_pwm('0', current_pan)
+        time.sleep(PAN_DELAY)
+
 def beep(t=0.12):
     try:
         buzzer.set_state(True); time.sleep(t); buzzer.set_state(False)
@@ -142,19 +160,25 @@ def do_scan(zone=None):
     found, images = {}, []
     servo.set_servo_pwm('1', TILT_ANGLE)
     for i, angle in enumerate(PAN_ANGLES):
-        servo.set_servo_pwm('0', angle)
-        time.sleep(0.7)
+        smooth_pan(angle)
+        time.sleep(SCAN_SETTLE)            # let the head stop moving
         frame = get_frame()
         if frame is None:
             continue
         r = model(frame, imgsz=640, conf=CONF, classes=list(OBJECTS.values()), verbose=False)[0]
+        h_img = frame.shape[0]
         for b in r.boxes:
             name, conf = model.names[int(b.cls)], float(b.conf)
+            x1, y1, x2, y2 = b.xyxy[0].tolist()
+            size = (y2 - y1) / h_img
+            if size < MIN_BOX_H:
+                print(f"  ignored far {name} (height {size:.2f} of image)")
+                continue
             found[name] = max(found.get(name, 0.0), conf)
         fname = f"scan_{stamp}_{zone or 'manual'}_{angle}.jpg"
         cv2.imwrite(os.path.join(SCAN_DIR, fname), r.plot())
         images.append(fname)
-    servo.set_servo_pwm('0', 90)
+    smooth_pan(90)
     result = {
         "number": len(scans) + 1,
         "time": datetime.datetime.now().strftime("%H:%M:%S"),
@@ -209,6 +233,7 @@ def control_loop():
     lost_since = None
     black_since = None
     last_seen7 = 0.0
+    straight_until = 0.0
     last_cp = 0.0
     stopped = True
 
@@ -258,15 +283,25 @@ def control_loop():
                 zone = ZONES[next_zone_idx]
                 stop_motors(); stopped = True
                 state = "scanning"
-                time.sleep(0.3)
-                do_scan(zone)
+                time.sleep(STOP_SETTLE)            # robot fully still before scanning
+                res = do_scan(zone)
+                if res["check"] and res["check"]["missing"]:
+                    print("  expected object missing - rescanning once")
+                    do_scan(zone)
+                    for k, c in res["found"].items():          # keep results from both scans
+                        lap_results[zone][k] = max(lap_results[zone].get(k, 0.0), c)
                 lap_done = (next_zone_idx == len(ZONES) - 1)
                 next_zone_idx = (next_zone_idx + 1) % len(ZONES)
                 # drive off the marker
                 state = "running"
-                mecanum_drive(BASE_DUTY, 0.0, 0.0)
-                time.sleep(CLEAR_TIME)
+                t0 = time.time()
+                while time.time() - t0 < CLEAR_TIME:          # straight until off the marker
+                    mecanum_drive(BASE_DUTY, 0.0, 0.0)
+                    if ir.read_all_infrared() != 7 and time.time() - t0 > 0.3:
+                        break
+                    time.sleep(0.01)
                 last_cp = time.time()
+                straight_until = time.time() + POST_ZONE_STRAIGHT
                 reset_pd()
                 if lap_done:
                     lap_report = finish_lap()
@@ -295,6 +330,10 @@ def control_loop():
                 stop_motors(); stopped = True
                 state = "paused"
                 message = "Line lost - paused. Put it back on the line and press Resume."
+                continue
+            if now < straight_until:
+                mecanum_drive(BASE_DUTY, 0.0, 0.0)   # just after a zone: keep going straight
+                time.sleep(0.01)
                 continue
             err = -3 if last_side == "left" else 3
 
@@ -401,7 +440,7 @@ function saveLayout(){
     .then(()=>{ document.getElementById('lsaved').innerText=' Saved!'; });
 }
 function setZone(z){ fetch('/setzone/'+LZ.indexOf(z)); }
-const P = {BASE_DUTY:[8,35,0.5], KP_DUTY:[0,15,0.25], KD_DUTY:[0,3,0.05], RAMP_DUTY:[1,100,1], SLOWDOWN:[0,0.4,0.01], CP_MIN_BLACK:[0.05,1.5,0.05]};
+const P = {BASE_DUTY:[8,35,0.5], KP_DUTY:[0,15,0.25], KD_DUTY:[0,3,0.05], RAMP_DUTY:[1,100,1], SLOWDOWN:[0,0.4,0.01], CP_MIN_BLACK:[0.05,1.5,0.05], MIN_BOX_H:[0,0.6,0.01]};
 function setp(n,v){ fetch('/set/'+n+'/'+v); document.getElementById(n+'_v').innerText=v; }
 function saveParams(){ fetch('/save').then(()=>{ document.getElementById('saved').innerText=' Saved!'; }); }
 fetch('/params').then(r=>r.json()).then(v=>{
@@ -457,7 +496,7 @@ def layout_api():
         print("Layout saved:", layout)
     return jsonify(zones=ZONES, objects=list(OBJECTS), layout=layout)
 
-TUNABLE = ["BASE_DUTY", "KP_DUTY", "KD_DUTY", "RAMP_DUTY", "SLOWDOWN", "CP_MIN_BLACK"]
+TUNABLE = ["BASE_DUTY", "KP_DUTY", "KD_DUTY", "RAMP_DUTY", "SLOWDOWN", "CP_MIN_BLACK", "MIN_BOX_H"]
 
 @app.route("/params")
 def get_params():
