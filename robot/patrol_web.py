@@ -3,6 +3,7 @@ import cv2
 import torch
 torch.set_num_threads(2)                     # leave CPU for driving and video
 from flask import Flask, Response, jsonify, send_from_directory, request
+import paho.mqtt.client as mqtt
 from picamera2 import Picamera2
 from ultralytics import YOLO
 
@@ -52,6 +53,9 @@ BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 SCAN_DIR = os.path.join(BASE_DIR, "scans")
 LAYOUT_FILE = os.path.join(BASE_DIR, "layout.json")
 PORT = 8080
+MQTT_HOST = "localhost"   # broker runs on the Pi itself
+MQTT_PORT = 1883
+TOPIC = "robot"
 # =====================================================================
 
 car, ir, servo, buzzer = Ordinary_Car(), Infrared(), Servo(), Buzzer()
@@ -60,6 +64,52 @@ picam2.configure(picam2.create_video_configuration(main={"size": (640, 480), "fo
 picam2.start()
 model = YOLO("yolo11n.pt")
 model(picam2.capture_array(), verbose=False)  # warm-up
+
+# ---------------- MQTT ----------------
+def on_connect(client, userdata, flags, reason_code, properties=None):
+    if reason_code == 0:
+        print("MQTT connected")
+        client.subscribe(f"{TOPIC}/cmd")
+        client.publish(f"{TOPIC}/online", "true", retain=True)
+    else:
+        print("MQTT connect failed:", reason_code)
+
+def on_message(client, userdata, msg):
+    c = msg.payload.decode(errors="ignore").strip().lower()
+    print("MQTT command:", c)
+    handle_command(c)
+
+mqttc = mqtt.Client(mqtt.CallbackAPIVersion.VERSION2, client_id="room-audit-robot")
+mqttc.on_connect = on_connect
+mqttc.on_message = on_message
+mqttc.will_set(f"{TOPIC}/online", "false", retain=True)   # broker sends this if the robot dies
+try:
+    mqttc.connect(MQTT_HOST, MQTT_PORT, keepalive=30)
+    mqttc.loop_start()
+except Exception as e:
+    print("MQTT not available (robot keeps working without it):", e)
+
+def publish(sub, data, retain=False):
+    try:
+        mqttc.publish(f"{TOPIC}/{sub}", json.dumps(data, ensure_ascii=False), qos=1, retain=retain)
+    except Exception as e:
+        print("MQTT publish error:", e)
+
+def now_str():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+def publish_status():
+    publish("status", {"time": now_str(), "state": state, "lap": lap,
+                       "next_zone": ZONES[next_zone_idx], "message": message}, retain=True)
+
+def status_loop():
+    last = None
+    while True:
+        cur = (state, lap, next_zone_idx, message)
+        if cur != last:
+            publish_status()
+            last = cur
+        time.sleep(1)
 
 def load_layout():
     try:
@@ -191,6 +241,7 @@ def do_scan(zone=None):
         result["check"] = check_zone(zone, found)
         lap_results[zone] = dict(found)
     scans.append(result)
+    publish("scan", dict(result, time=now_str()))
     summary = ", ".join(f"{k} {v:.0%}" for k, v in found.items()) or "nothing"
     message = f"{result['zone']}: {summary}"
     print(f"[Scan {result['number']}] {message}  check={result['check']}")
@@ -305,6 +356,11 @@ def control_loop():
                 reset_pd()
                 if lap_done:
                     lap_report = finish_lap()
+                    publish("lap", {"time": now_str(), "lap": lap, "report": lap_report,
+                                    "results": {z: f for z, f in lap_results.items()}})
+                    for line in lap_report:
+                        if not line.startswith("✅"):
+                            publish("alert", {"time": now_str(), "lap": lap, "text": line})
                     print(f"===== Lap {lap} report =====")
                     for line in lap_report:
                         print("  " + line)
@@ -456,8 +512,7 @@ setInterval(refresh, 1000); refresh();
 def index():
     return PAGE
 
-@app.route("/cmd/<c>")
-def command(c):
+def handle_command(c):
     global state, message, scan_requested, next_zone_idx, lap_report
     if c == "start":
         state, message = "running", "Patrolling - following the line"
@@ -475,7 +530,11 @@ def command(c):
         next_zone_idx = 0
         lap_results.clear()
         message = f"Lap reset - next zone is {ZONES[0]}"
-    return jsonify(ok=True, state=state)
+    return state
+
+@app.route("/cmd/<c>")
+def command(c):
+    return jsonify(ok=True, state=handle_command(c))
 
 @app.route("/setzone/<int:i>")
 def set_zone(i):
@@ -548,6 +607,7 @@ if __name__ == "__main__":
     os.makedirs(SCAN_DIR, exist_ok=True)
     threading.Thread(target=camera_loop, daemon=True).start()
     threading.Thread(target=control_loop, daemon=True).start()
+    threading.Thread(target=status_loop, daemon=True).start()
     servo.set_servo_pwm('0', 90); servo.set_servo_pwm('1', TILT_ANGLE)
     print(f"Open http://<robot-ip>:{PORT}")
     try:
