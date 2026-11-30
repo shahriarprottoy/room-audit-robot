@@ -70,12 +70,21 @@ def on_connect(client, userdata, flags, reason_code, properties=None):
     if reason_code == 0:
         print("MQTT connected")
         client.subscribe(f"{TOPIC}/cmd")
+        client.subscribe(f"{TOPIC}/layout/set")
         client.publish(f"{TOPIC}/online", "true", retain=True)
     else:
         print("MQTT connect failed:", reason_code)
 
 def on_message(client, userdata, msg):
-    c = msg.payload.decode(errors="ignore").strip().lower()
+    text = msg.payload.decode(errors="ignore").strip()
+    if msg.topic == f"{TOPIC}/layout/set":
+        try:
+            apply_layout(json.loads(text))
+            print("Layout updated over MQTT")
+        except Exception as e:
+            print("Bad layout message:", e)
+        return
+    c = text.lower()
     print("MQTT command:", c)
     handle_command(c)
 
@@ -102,7 +111,19 @@ def publish_status():
     publish("status", {"time": now_str(), "state": state, "lap": lap,
                        "next_zone": ZONES[next_zone_idx], "message": message}, retain=True)
 
+def publish_layout():
+    publish("layout", {"zones": ZONES, "objects": list(OBJECTS), "layout": layout}, retain=True)
+
+def apply_layout(data):
+    global layout
+    layout = {z: [o for o in data.get(z, []) if o in OBJECTS] for z in ZONES}
+    with open(LAYOUT_FILE, "w") as f:
+        json.dump(layout, f, indent=2)
+    print("Layout saved:", layout)
+    publish_layout()
+
 def status_loop():
+    publish_layout()
     last = None
     while True:
         cur = (state, lap, next_zone_idx, message)
@@ -548,11 +569,7 @@ def set_zone(i):
 def layout_api():
     global layout
     if request.method == "POST":
-        data = request.get_json(force=True) or {}
-        layout = {z: [o for o in data.get(z, []) if o in OBJECTS] for z in ZONES}
-        with open(LAYOUT_FILE, "w") as f:
-            json.dump(layout, f, indent=2)
-        print("Layout saved:", layout)
+        apply_layout(request.get_json(force=True) or {})
     return jsonify(zones=ZONES, objects=list(OBJECTS), layout=layout)
 
 TUNABLE = ["BASE_DUTY", "KP_DUTY", "KD_DUTY", "RAMP_DUTY", "SLOWDOWN", "CP_MIN_BLACK", "MIN_BOX_H"]
@@ -577,6 +594,10 @@ def save_params():
         src = re.sub(rf"^{n}\s*=\s*[^#\n]*", f"{n} = {globals()[n]} ", src, count=1, flags=re.M)
     open(path, "w").write(src)
     return jsonify(ok=True)
+
+@app.route("/dashboard")
+def dashboard():
+    return send_from_directory(os.path.join(BASE_DIR, "static"), "dashboard.html")
 
 @app.route("/status")
 def status():

@@ -1,0 +1,228 @@
+<!doctype html>
+<html lang="en"><head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="theme-color" content="#111318">
+<title>Room Audit Dashboard</title>
+<style>
+:root{--bg:#0f1115;--card:#1a1d24;--text:#e8e8ea;--muted:#9aa0a6;--ok:#34c759;--bad:#ff453a;--warn:#ffcc00;--blue:#2d6cdf}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);font-family:system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+header{position:sticky;top:0;background:#111318;padding:12px 14px;border-bottom:1px solid #262a33;z-index:5}
+h1{font-size:18px;margin:0 0 8px}
+.row{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.pill{font-size:13px;padding:4px 10px;border-radius:999px;background:#262a33}
+.dot{display:inline-block;width:9px;height:9px;border-radius:50%;margin-right:6px;background:#666}
+main{padding:12px;max-width:900px;margin:auto}
+.card{background:var(--card);border-radius:14px;padding:12px 14px;margin-bottom:12px}
+.card h2{font-size:16px;margin:0 0 10px;display:flex;justify-content:space-between;align-items:center}
+.btns{display:grid;grid-template-columns:repeat(3,1fr);gap:8px}
+button{font-size:15px;padding:12px 8px;border:none;border-radius:10px;color:#fff;background:#3a3f4b;cursor:pointer}
+.start{background:#2a9d4b}.pause{background:#d08b16}.stop{background:#d33}.scan{background:var(--blue)}
+.small{font-size:12px;padding:6px 10px}
+.muted{color:var(--muted);font-size:13px}
+.alert{padding:8px 10px;border-radius:10px;margin:6px 0;background:#2a1f1f;border-left:4px solid var(--bad)}
+.alert.warn{background:#2a2614;border-left-color:var(--warn)}
+.alert.new{animation:flash 1s ease 3}
+@keyframes flash{50%{background:#6a2a2a}}
+.item{border-top:1px solid #2a2e37;padding:8px 0}
+.item:first-child{border-top:none}
+.thumbs img{width:32%;margin:0.5%;border-radius:8px}
+table{width:100%;border-collapse:collapse;font-size:14px}
+td,th{padding:6px 4px;text-align:center;border-bottom:1px solid #2a2e37}
+td:first-child,th:first-child{text-align:left}
+input[type=checkbox]{width:20px;height:20px}
+.ok{color:var(--ok)}.bad{color:var(--bad)}.warnc{color:var(--warn)}
+</style></head>
+<body>
+<header>
+ <h1>Room Audit Robot</h1>
+ <div class="row">
+  <span class="pill"><span class="dot" id="brokerDot"></span><span id="brokerTxt">Broker: connecting...</span></span>
+  <span class="pill"><span class="dot" id="robotDot"></span><span id="robotTxt">Robot: unknown</span></span>
+  <span class="pill" id="alertCount">Alerts: 0</span>
+ </div>
+</header>
+<main>
+ <div class="card"><h2>Status <span class="muted" id="updated"></span></h2>
+  <div id="status" class="muted">Waiting for robot...</div></div>
+
+ <div class="card"><h2>Control</h2>
+  <div class="btns">
+   <button class="start" onclick="send('start')">&#9654; Start</button>
+   <button class="pause" onclick="send('pause')">&#9208; Pause</button>
+   <button class="stop"  onclick="send('stop')">&#9940; Stop</button>
+   <button class="scan"  onclick="send('scan')">&#128247; Scan</button>
+   <button onclick="send('resetlap')">&#8634; Reset lap</button>
+   <button id="soundBtn" onclick="toggleSound()">&#128277; Sound off</button>
+  </div>
+  <div id="cmdMsg" class="muted" style="margin-top:8px"></div></div>
+
+ <div class="card"><h2>Alerts <button class="small" onclick="clearAlerts()">Clear</button></h2>
+  <div id="alerts" class="muted">No alerts.</div></div>
+
+ <div class="card"><h2>Lap history <button class="small" onclick="clearLaps()">Clear</button></h2>
+  <div id="laps" class="muted">No laps yet.</div></div>
+
+ <div class="card"><h2>Expected layout <button class="small scan" onclick="saveLayout()">Save</button></h2>
+  <div id="layout" class="muted">Waiting for layout from robot...</div>
+  <div id="layoutMsg" class="muted" style="margin-top:6px"></div></div>
+
+ <div class="card"><h2>Latest scans</h2><div id="scans" class="muted">No scans yet.</div></div>
+</main>
+
+<script src="/static/mqtt.min.js"></script>
+<script>
+const HOST = location.hostname;
+const SCAN_URL = 'http://' + HOST + ':8080/scans/';
+
+function esc(s){ return String(s == null ? '' : s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c])); }
+function store(k, v){ try { localStorage.setItem(k, JSON.stringify(v)); } catch(e) {} }
+function load(k, d){ try { const v = localStorage.getItem(k); return v ? JSON.parse(v) : d; } catch(e) { return d; } }
+
+let alerts = load('ra_alerts', []);
+let laps = load('ra_laps', []);
+let scans = [];
+let layoutData = null;
+let soundOn = false, audioCtx = null;
+
+// ---------- MQTT over WebSockets ----------
+const client = mqtt.connect('ws://' + HOST + ':9001', {
+  clientId: 'dashboard-' + Math.random().toString(16).slice(2, 8),
+  reconnectPeriod: 2000
+});
+client.on('connect',   () => { setDot('broker', true, 'Broker: connected'); client.subscribe('robot/#', {qos: 1}); });
+client.on('reconnect', () => setDot('broker', false, 'Broker: reconnecting...'));
+client.on('offline',   () => setDot('broker', false, 'Broker: offline'));
+client.on('error',     () => setDot('broker', false, 'Broker: error'));
+client.on('message', (topic, payload) => {
+  const txt = payload.toString();
+  let d; try { d = JSON.parse(txt); } catch(e) { d = txt; }
+  if (topic === 'robot/online') { const on = (d === true || d === 'true'); setDot('robot', on, on ? 'Robot: online' : 'Robot: OFFLINE'); }
+  else if (topic === 'robot/status') showStatus(d);
+  else if (topic === 'robot/scan')   addScan(d);
+  else if (topic === 'robot/lap')    addLap(d);
+  else if (topic === 'robot/alert')  addAlert(d);
+  else if (topic === 'robot/layout') showLayout(d);
+});
+
+function setDot(which, ok, text){
+  document.getElementById(which + 'Dot').style.background = ok ? 'var(--ok)' : 'var(--bad)';
+  document.getElementById(which + 'Txt').innerText = text;
+}
+function send(cmd){
+  const m = document.getElementById('cmdMsg');
+  if (!client.connected){ m.innerText = 'Not connected to the MQTT broker.'; return; }
+  client.publish('robot/cmd', cmd, {qos: 1});
+  m.innerText = 'Sent: ' + cmd;
+}
+
+// ---------- Status ----------
+function showStatus(s){
+  document.getElementById('status').innerHTML =
+    '<b>State:</b> ' + esc(s.state) + ' &nbsp; <b>Lap:</b> ' + esc(s.lap) +
+    ' &nbsp; <b>Next zone:</b> ' + esc(s.next_zone) + '<br>' + esc(s.message);
+  document.getElementById('updated').innerText = s.time ? String(s.time).slice(11) : '';
+}
+
+// ---------- Alerts ----------
+function addAlert(a){
+  alerts.unshift({time: a.time, lap: a.lap, text: a.text});
+  alerts = alerts.slice(0, 50); store('ra_alerts', alerts);
+  renderAlerts(true); notify();
+}
+function renderAlerts(flash){
+  const el = document.getElementById('alerts'), c = document.getElementById('alertCount');
+  c.innerText = 'Alerts: ' + alerts.length;
+  c.style.background = alerts.length ? '#7a2420' : '#262a33';
+  if (!alerts.length){ el.innerHTML = 'No alerts.'; return; }
+  el.innerHTML = alerts.map((a, i) =>
+    '<div class="alert' + (String(a.text).indexOf('MISSING') >= 0 ? '' : ' warn') + (i === 0 && flash ? ' new' : '') + '">' +
+    esc(a.text) + '<div class="muted">Lap ' + esc(a.lap) + ' &middot; ' + esc(a.time) + '</div></div>').join('');
+}
+function clearAlerts(){ alerts = []; store('ra_alerts', alerts); renderAlerts(false); }
+
+// ---------- Laps ----------
+function lineClass(t){ return t.startsWith('✅') ? 'ok' : (t.indexOf('MISSING') >= 0 ? 'bad' : 'warnc'); }
+function addLap(l){
+  if (laps.some(x => x.lap === l.lap && x.time === l.time)) return;   // already shown (retained)
+  laps.unshift(l); laps = laps.slice(0, 20); store('ra_laps', laps); renderLaps();
+}
+function renderLaps(){
+  const el = document.getElementById('laps');
+  if (!laps.length){ el.innerHTML = 'No laps yet.'; return; }
+  el.innerHTML = laps.map(l => {
+    const problems = (l.report || []).filter(t => !t.startsWith('✅')).length;
+    return '<div class="item"><b>Lap ' + esc(l.lap) + '</b> <span class="muted">' + esc(l.time) + '</span> ' +
+      (problems ? '<span class="bad">' + problems + ' problem(s)</span>' : '<span class="ok">all OK</span>') +
+      (l.report || []).map(t => '<div class="' + lineClass(t) + '">' + esc(t) + '</div>').join('') + '</div>';
+  }).join('');
+}
+function clearLaps(){ laps = []; store('ra_laps', laps); renderLaps(); }
+
+// ---------- Scans ----------
+function addScan(s){ scans.unshift(s); scans = scans.slice(0, 6); renderScans(); }
+function renderScans(){
+  document.getElementById('scans').innerHTML = scans.map(s => {
+    const f = s.found || {};
+    const found = Object.keys(f).map(k => esc(k) + ' (' + Math.round(f[k] * 100) + '%)').join(', ') || 'nothing';
+    let check = '';
+    if (s.check){
+      check = s.check.ok.map(o => '<span class="ok">&#10004; ' + esc(o) + '</span> ').join('') +
+              s.check.missing.map(o => '<span class="bad">&#10008; ' + esc(o) + '</span> ').join('') +
+              s.check.unexpected.map(o => '<span class="warnc">+ ' + esc(o) + '</span> ').join('');
+    }
+    const imgs = (s.images || []).map(i => {
+      const u = SCAN_URL + encodeURIComponent(i);
+      return '<a href="' + u + '" target="_blank"><img src="' + u + '"></a>';
+    }).join('');
+    return '<div class="item"><b>' + esc(s.zone) + '</b> <span class="muted">' + esc(s.time) + '</span><br>Found: ' + found +
+      (check ? '<br>' + check : '') + '<div class="thumbs">' + imgs + '</div></div>';
+  }).join('');
+}
+
+// ---------- Layout editor (sent over MQTT) ----------
+function showLayout(d){
+  layoutData = d;
+  let h = '<table><tr><th>Zone</th>' + d.objects.map(o => '<th>' + esc(o) + '</th>').join('') + '</tr>';
+  d.zones.forEach(z => {
+    h += '<tr><td><b>' + esc(z) + '</b></td>' + d.objects.map(o =>
+      '<td><input type="checkbox" data-z="' + esc(z) + '" data-o="' + esc(o) + '"' +
+      ((d.layout[z] || []).includes(o) ? ' checked' : '') + '></td>').join('') + '</tr>';
+  });
+  document.getElementById('layout').innerHTML = h + '</table>';
+  const m = document.getElementById('layoutMsg');
+  if (m.innerText.startsWith('Sending')) m.innerText = 'Saved on the robot ✔';
+}
+function saveLayout(){
+  if (!layoutData || !client.connected) return;
+  const L = {}; layoutData.zones.forEach(z => { L[z] = []; });
+  document.querySelectorAll('#layout input').forEach(cb => { if (cb.checked) L[cb.dataset.z].push(cb.dataset.o); });
+  client.publish('robot/layout/set', JSON.stringify(L), {qos: 1});
+  document.getElementById('layoutMsg').innerText = 'Sending to robot...';
+}
+
+// ---------- Sound / vibration for alerts ----------
+function toggleSound(){
+  soundOn = !soundOn;
+  if (soundOn && !audioCtx){ try { audioCtx = new (window.AudioContext || window.webkitAudioContext)(); } catch(e) {} }
+  document.getElementById('soundBtn').innerHTML = soundOn ? '&#128276; Sound on' : '&#128277; Sound off';
+  if (soundOn) beep();
+}
+function beep(){
+  if (!audioCtx) return;
+  const o = audioCtx.createOscillator(), g = audioCtx.createGain();
+  o.frequency.value = 880; o.connect(g); g.connect(audioCtx.destination);
+  g.gain.setValueAtTime(0.2, audioCtx.currentTime);
+  o.start(); o.stop(audioCtx.currentTime + 0.25);
+}
+function notify(){
+  if (soundOn) beep();
+  if (navigator.vibrate) navigator.vibrate([200, 100, 200]);
+}
+
+renderAlerts(false); renderLaps();
+</script>
+</body></html>
