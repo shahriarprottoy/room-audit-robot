@@ -297,6 +297,51 @@ def finish_lap():
     return report
 
 # ---------------- Control thread (driving + markers + scanning) ----------------
+import time
+import threading
+
+# ---------- extras: obstacle stop, battery monitor, live map ----------
+import extras
+_guard, _tracker = extras.start(ZONES)
+_drive_lock = threading.Lock()
+_last_cmd = [(), {}]
+_raw_drive = mecanum_drive
+def _is_moving(a, k):
+    return any(isinstance(x, (int, float)) and abs(x) > 1e-6 for x in list(a) + list(k.values()))
+def mecanum_drive(*a, **k):
+    moving = _is_moving(a, k)
+    _tracker.drove(moving)
+    with _drive_lock:
+        _last_cmd[0], _last_cmd[1] = a, k
+        if moving and _guard.blocked:
+            return _raw_drive(*[0 for _ in a], **{n: 0 for n in k})
+        return _raw_drive(*a, **k)
+def _obstacle_changed(blocked):
+    a, k = _last_cmd
+    if not a and not k: return
+    with _drive_lock:
+        if blocked:  _raw_drive(*[0 for _ in a], **{n: 0 for n in k})   # stop right away
+        # path clear: no motor command here, the patrol loop drives on by itself
+_guard.on_change = _obstacle_changed
+def _keep_head_level():
+    # every 2 s, outside scans, put the head back to straight ahead
+    while True:
+        time.sleep(2)
+        if _tracker.state != "scanning":
+            try:
+                servo.set_servo_pwm('0', 90); servo.set_servo_pwm('1', TILT_ANGLE)
+            except Exception as e:
+                print("head level:", e)
+threading.Thread(target=_keep_head_level, daemon=True).start()
+_raw_scan = do_scan
+def do_scan(zone=None, *a, **k):
+    _tracker.arrived(zone)
+    try:
+        return _raw_scan(zone, *a, **k)
+    finally:
+        _tracker.left(zone)
+# ----------------------------------------------------------------------
+
 def control_loop():
     global state, message, scan_requested, next_zone_idx, lap, lap_report, last_black
     err = last_err = rate = 0.0
