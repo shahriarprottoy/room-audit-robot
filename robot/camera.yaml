@@ -1,0 +1,10 @@
+{
+    "version": 1.0,
+    "target": "bcm2835",
+    "pipeline_handler":
+    {
+        "min_unicam_buffers": 2,
+        "min_total_unicam_buffers": 6,
+        "camera_timeout_value_ms": 5000
+    }
+}

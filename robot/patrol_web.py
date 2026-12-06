@@ -152,6 +152,7 @@ lap_report = []
 last_black = 0.0
 frame_lock = threading.Lock()
 latest_frame = None
+frame_time = 0.0
 _last_duty = (0.0, 0.0, 0.0, 0.0)
 
 # ---------------- Mecanum drive ----------------
@@ -202,12 +203,35 @@ def beep(t=0.12):
         pass
 
 # ---------------- Camera thread ----------------
+def reopen_camera():
+    """Close the camera completely and open it again (recovers from 'frontend timed out')."""
+    global picam2
+    try:
+        picam2.close()
+    except Exception as e:
+        print("camera close:", e, flush=True)
+    time.sleep(1.0)
+    picam2 = Picamera2()
+    picam2.configure(picam2.create_video_configuration(main={"size": (640, 480), "format": "RGB888"}))
+    picam2.start()
+    print("camera reopened", flush=True)
+
 def camera_loop():
-    global latest_frame
+    global latest_frame, frame_time
     while True:
-        f = picam2.capture_array()
+        try:
+            f = picam2.capture_array(wait=3.0)
+        except Exception as e:
+            print("camera stalled (", type(e).__name__, ") - reopening the camera", flush=True)
+            try:
+                reopen_camera()
+            except Exception as e2:
+                print("camera reopen failed:", e2, flush=True)
+                time.sleep(3)
+            continue
         with frame_lock:
             latest_frame = f
+            frame_time = time.time()
 
 def get_frame():
     with frame_lock:
@@ -232,7 +256,10 @@ def do_scan(zone=None):
     servo.set_servo_pwm('1', TILT_ANGLE)
     for i, angle in enumerate(PAN_ANGLES):
         smooth_pan(angle)
+        t_angle = time.time()
         time.sleep(SCAN_SETTLE)            # let the head stop moving
+        while frame_time < t_angle + SCAN_SETTLE - 0.2 and time.time() - t_angle < 10:
+            time.sleep(0.1)                # camera recovering: wait for a fresh picture
         frame = get_frame()
         if frame is None:
             continue
@@ -297,51 +324,6 @@ def finish_lap():
     return report
 
 # ---------------- Control thread (driving + markers + scanning) ----------------
-import time
-import threading
-
-# ---------- extras: obstacle stop, battery monitor, live map ----------
-import extras
-_guard, _tracker = extras.start(ZONES)
-_drive_lock = threading.Lock()
-_last_cmd = [(), {}]
-_raw_drive = mecanum_drive
-def _is_moving(a, k):
-    return any(isinstance(x, (int, float)) and abs(x) > 1e-6 for x in list(a) + list(k.values()))
-def mecanum_drive(*a, **k):
-    moving = _is_moving(a, k)
-    _tracker.drove(moving)
-    with _drive_lock:
-        _last_cmd[0], _last_cmd[1] = a, k
-        if moving and _guard.blocked:
-            return _raw_drive(*[0 for _ in a], **{n: 0 for n in k})
-        return _raw_drive(*a, **k)
-def _obstacle_changed(blocked):
-    a, k = _last_cmd
-    if not a and not k: return
-    with _drive_lock:
-        if blocked:  _raw_drive(*[0 for _ in a], **{n: 0 for n in k})   # stop right away
-        # path clear: no motor command here, the patrol loop drives on by itself
-_guard.on_change = _obstacle_changed
-def _keep_head_level():
-    # every 2 s, outside scans, put the head back to straight ahead
-    while True:
-        time.sleep(2)
-        if _tracker.state != "scanning":
-            try:
-                servo.set_servo_pwm('0', 90); servo.set_servo_pwm('1', TILT_ANGLE)
-            except Exception as e:
-                print("head level:", e)
-threading.Thread(target=_keep_head_level, daemon=True).start()
-_raw_scan = do_scan
-def do_scan(zone=None, *a, **k):
-    _tracker.arrived(zone)
-    try:
-        return _raw_scan(zone, *a, **k)
-    finally:
-        _tracker.left(zone)
-# ----------------------------------------------------------------------
-
 def control_loop():
     global state, message, scan_requested, next_zone_idx, lap, lap_report, last_black
     err = last_err = rate = 0.0

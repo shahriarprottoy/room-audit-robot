@@ -71,15 +71,16 @@
   }
   function showPos(d) {
     if (!zones.length || zones.join() !== (d.zones || []).join()) drawZones(d.zones || []);
-    const n = zones.length || 1, i = Math.max(0, zones.indexOf(d.state === "scanning" ? d.zone : d.from));
-    const frac = (d.state === "scanning") ? i / n : (i + (d.progress || 0)) / n;
+    const n = zones.length || 1, atZone = d.state === "scanning" && d.zone;
+    const i = Math.max(0, zones.indexOf(atZone ? d.zone : d.from));
+    const frac = atZone ? i / n : (i + (d.progress || 0)) / n;
     const p = at(frac), bot = $("xm-bot");
     bot.setAttribute("cx", p.x); bot.setAttribute("cy", p.y);
     bot.setAttribute("fill", d.state === "blocked" ? "#FF7A7A" : d.state === "scanning" ? "#3DD9F5" : "#FFB547");
     bot.classList.toggle("pulse", d.state === "scanning" || d.state === "blocked");
     zones.forEach((z, k) => { const r = $("xz-" + k); if (r) r.setAttribute("fill", z === d.zone ? "#3DD9F5" : "#EEF1F7"); });
     $("xm-s").textContent = {
-      scanning: `Scanning ${d.zone}`, driving: `Driving ${d.from} → ${d.to}`,
+      scanning: d.zone ? `Scanning ${d.zone}` : "Manual scan", driving: `Driving ${d.from} → ${d.to}`,
       blocked: `Stopped: obstacle between ${d.from} and ${d.to}`, idle: "Stopped"
     }[d.state] || d.state;
   }

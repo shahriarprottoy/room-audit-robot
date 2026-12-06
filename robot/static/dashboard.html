@@ -167,7 +167,9 @@ function addScan(s){ scans.unshift(s); scans = scans.slice(0, 6); renderScans();
 function renderScans(){
   document.getElementById('scans').innerHTML = scans.map(s => {
     const f = s.found || {};
-    const found = Object.keys(f).map(k => esc(k) + ' (' + Math.round(f[k] * 100) + '%)').join(', ') || 'nothing';
+    const dist = s.distance || {};
+    const found = Object.keys(f).map(k => esc(k) + ' (' + Math.round(f[k] * 100) + '%' +
+      (dist[k] ? ', ' + Math.round(dist[k]) + ' cm' : '') + ')').join(', ') || 'nothing';
     let check = '';
     if (s.check){
       check = s.check.ok.map(o => '<span class="ok">&#10004; ' + esc(o) + '</span> ').join('') +
